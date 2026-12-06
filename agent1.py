@@ -541,72 +541,34 @@ if st.session_state.df is not None:
 
     st.markdown("---")
 
-    # Tabs
-    tab1, tab2, tab3 = st.tabs([
-        "Chat with KAUTILYA",
-        "Auto Visualizations",
-        "Data Explorer"
-    ])
+    # View switcher (replaces st.tabs so the chat box can stay pinned
+    # at the bottom of the screen)
+    view = st.radio(
+        "View",
+        ["Chat with KAUTILYA", "Auto Visualizations", "Data Explorer"],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="view"
+    )
 
     # --------------------------------------------------------
-    # TAB 1 — CHAT
+    # VIEW 1 — CHAT
     # --------------------------------------------------------
-    with tab1:
+    if view == "Chat with KAUTILYA":
         st.markdown("### Ask KAUTILYA Anything")
 
-        # Display chat history
-        for message in st.session_state.messages:
-            with st.chat_message(message["role"]):
-                st.markdown(message["content"])
-
-        # Play voice reply once (in the visitor's browser)
-        if st.session_state.last_audio:
-            st.audio(
-                st.session_state.last_audio,
-                format="audio/mp3",
-                autoplay=True
-            )
-            st.session_state.last_audio = None
-
-        # Input Methods
-        col_text, col_voice = st.columns([3, 1])
-
-        with col_text:
-            user_input = st.text_input(
-                "Type your question here...",
-                placeholder="e.g. What are the top selling products?",
-                key="text_input"
-            )
-
-        with col_voice:
-            st.markdown("<br>", unsafe_allow_html=True)
-            voice_btn = st.button("Speak")
-
-        # Handle voice input
-        if voice_btn:
-            voice_text, voice_error = listen()
-            if voice_error:
-                st.error(voice_error)
-            else:
-                st.success(f"You said: {voice_text}")
-                handle_question(voice_text)
-                st.rerun()
-
-        # Buttons
-        col_send, col_auto = st.columns(2)
-
-        with col_send:
-            send_btn = st.button("Ask KAUTILYA")
-
+        col_auto, col_voice, col_clear = st.columns(3)
         with col_auto:
             auto_btn = st.button("Auto Analyze Dataset")
+        with col_voice:
+            voice_btn = st.button("Speak")
+        with col_clear:
+            clear_btn = st.button("Clear Chat")
 
-        if send_btn:
-            if user_input.strip():
-                handle_question(user_input.strip())
-                st.rerun()
-            else:
-                st.warning("Type a question first.")
+        if clear_btn:
+            st.session_state.messages = []
+            st.session_state.last_audio = None
+            st.rerun()
 
         if auto_btn:
             auto_question = """
@@ -623,10 +585,41 @@ if st.session_state.df is not None:
             )
             st.rerun()
 
+        if voice_btn:
+            voice_text, voice_error = listen()
+            if voice_error:
+                st.error(voice_error)
+            else:
+                handle_question(voice_text)
+                st.rerun()
+
+        # Chat history
+        for message in st.session_state.messages:
+            with st.chat_message(message["role"]):
+                st.markdown(message["content"])
+
+        # Chat box: pinned at the bottom, press Enter to send
+        prompt = st.chat_input("Ask KAUTILYA about your data...")
+        if prompt:
+            with st.chat_message("user"):
+                st.markdown(prompt)
+            handle_question(prompt)
+            with st.chat_message("assistant"):
+                st.markdown(st.session_state.messages[-1]["content"])
+
+        # Play voice reply once (in the visitor's browser)
+        if st.session_state.last_audio:
+            st.audio(
+                st.session_state.last_audio,
+                format="audio/mp3",
+                autoplay=True
+            )
+            st.session_state.last_audio = None
+
     # --------------------------------------------------------
-    # TAB 2 — VISUALIZATIONS
+    # VIEW 2 — VISUALIZATIONS
     # --------------------------------------------------------
-    with tab2:
+    elif view == "Auto Visualizations":
         st.markdown("### Auto Visualizations")
 
         viz_type = st.selectbox(
@@ -657,7 +650,7 @@ if st.session_state.df is not None:
     # --------------------------------------------------------
     # TAB 3 — DATA EXPLORER
     # --------------------------------------------------------
-    with tab3:
+    elif view == "Data Explorer":
         st.markdown("### Data Explorer")
 
         col_a, col_b = st.columns(2)
