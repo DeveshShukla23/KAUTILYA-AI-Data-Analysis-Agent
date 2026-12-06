@@ -8,11 +8,13 @@ import os
 import re
 import io
 import time
+import base64
 import random
 import asyncio
 import tempfile
 
 import streamlit as st
+import streamlit.components.v1 as components
 import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
@@ -183,6 +185,10 @@ CLOSING_LINES = [
     "look at something? Ask me anytime.",
 ]
 
+# Typing speed (characters per second) when the voice briefing is ON
+TYPING_CPS_WAITING = 60    # while the voice is still being prepared
+TYPING_CPS_FAST = 300      # if the voice fails, finish typing quickly
+
 # Public-deployment protection: limit questions per visitor session
 MAX_QUESTIONS_PER_SESSION = 30
 
@@ -251,6 +257,53 @@ def safe_cached_tts(text, voice):
 
 def current_voice():
     return KAUTILYA_VOICE
+
+
+def show_voice_button(audio_bytes, autoplay=True):
+    """A simple glowing button instead of the audio bar.
+    Glows while speaking, stops glowing when the briefing ends.
+    Tap to pause / resume / listen again."""
+    b64 = base64.b64encode(audio_bytes).decode()
+    auto = "true" if autoplay else "false"
+    html = """
+<style>
+  body { margin: 0; background: transparent; font-family: "Source Sans Pro", sans-serif; }
+  #vb {
+    background: linear-gradient(135deg, #e94560, #c62a47);
+    color: #fff; border: none; border-radius: 10px;
+    padding: 11px 26px; font-size: 15px; font-weight: 600;
+    cursor: pointer; transition: all .2s;
+  }
+  #vb.idle { background: #1a1a2e; border: 1px solid #e94560; color: #e94560; }
+  #vb.glow { animation: pulse 1.3s infinite; }
+  @keyframes pulse {
+    0%   { box-shadow: 0 0 0 0 rgba(233,69,96,.75), 0 0 10px rgba(233,69,96,.6); }
+    70%  { box-shadow: 0 0 0 16px rgba(233,69,96,0), 0 0 22px rgba(233,69,96,.9); }
+    100% { box-shadow: 0 0 0 0 rgba(233,69,96,0), 0 0 10px rgba(233,69,96,.6); }
+  }
+</style>
+<button id="vb" class="idle">Tap to listen</button>
+<audio id="a" preload="auto" src="data:audio/mp3;base64,__B64__"></audio>
+<script>
+  const a = document.getElementById("a"), b = document.getElementById("vb");
+  function ui(text, glow) {
+    b.textContent = text;
+    b.className = glow ? "glow" : "idle";
+  }
+  a.addEventListener("playing", () => ui("KAUTILYA is speaking... (tap to pause)", true));
+  a.addEventListener("pause",   () => { if (!a.ended) ui("Paused (tap to resume)", false); });
+  a.addEventListener("ended",   () => ui("Listen again", false));
+  b.addEventListener("click", () => {
+    if (a.ended) { a.currentTime = 0; }
+    if (a.paused) { a.play().catch(() => {}); } else { a.pause(); }
+  });
+  if (__AUTO__) { a.play().catch(() => ui("Tap to listen", false)); }
+</script>
+""".replace("__B64__", b64).replace("__AUTO__", auto)
+    if hasattr(st, "iframe"):
+        st.iframe(html, height=62)            # newer Streamlit
+    else:
+        components.html(html, height=62)      # older Streamlit
 
 
 def listen():
@@ -384,17 +437,30 @@ NO_MODEL_MSG = (
 )
 
 
-def call_groq(messages, temperature=0.7, max_tokens=3000):
+def call_groq(messages, temperature=0.7, max_tokens=3000,
+              models=None, reasoning_effort=None):
     """Normal (non-streaming) call. Tries each model until one gives text."""
     last_error = None
-    for model in MODEL_CANDIDATES:
+    for model in (models or MODEL_CANDIDATES):
+        kwargs = dict(
+            model=model,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens
+        )
+        # lower "thinking" = faster answer (only for gpt-oss models)
+        if reasoning_effort and model.startswith("openai/gpt-oss"):
+            kwargs["reasoning_effort"] = reasoning_effort
         try:
-            response = client.chat.completions.create(
-                model=model,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens
-            )
+            try:
+                response = client.chat.completions.create(**kwargs)
+            except NotFoundError:
+                raise
+            except Exception:
+                if "reasoning_effort" not in kwargs:
+                    raise
+                kwargs.pop("reasoning_effort")   # retry without it
+                response = client.chat.completions.create(**kwargs)
             text = (response.choices[0].message.content or "").strip()
             if text:
                 return text
@@ -453,7 +519,7 @@ Rules:
 - Do not read column names, tables or lists. Explain the meaning instead.
 - Plain spoken text only: no markdown, no bullets, no symbols, no emojis.
 - Do NOT add a goodbye or sign-off line. One is added automatically.
-- Length: 90 to 130 words.
+- Length: 70 to 100 words.
 """
 
 
@@ -492,9 +558,11 @@ def make_spoken_script(question, material, from_data=False):
                 {"role": "user", "content": content},
             ],
             temperature=0.8,
-            max_tokens=3000
+            max_tokens=3000,
+            models=["openai/gpt-oss-20b"] + MODEL_CANDIDATES,
+            reasoning_effort="low"
         )
-        return clean_for_speech(script), None
+        return clean_for_speech(script, 120), None
     except Exception as e:
         return None, str(e)
 
@@ -516,9 +584,10 @@ def voice_job(question, material, voice, from_data):
 
 
 def run_turn(question, display_text=None):
-    """One chat turn: stream the written answer like typing. If voice is ON,
-    a background job makes the spoken briefing at the same time, and it starts
-    playing as soon as it is ready, while the report is still typing."""
+    """One chat turn. Voice OFF: the answer types out fast. Voice ON: the
+    spoken briefing is prepared in the background while the answer already
+    types slowly; when the voice is ready it starts speaking (glowing button)
+    and the typing speed adjusts so both finish around the same time."""
     shown = display_text or question
     st.session_state.voice_error = None
     st.session_state.last_briefing_audio = None
@@ -539,32 +608,72 @@ def run_turn(question, display_text=None):
     messages = build_messages(question, st.session_state.data_summary)
 
     assistant_box = st.chat_message("assistant")
-    audio_slot = st.empty()          # the audio player appears here
-    executor = ThreadPoolExecutor(max_workers=1)
-    vs = {"future": None, "played": False}
+    audio_slot = st.empty()          # the glowing voice button appears here
 
-    if voice_on:
-        # starts NOW, in parallel with the written answer
-        vs["future"] = executor.submit(
-            voice_job, question, st.session_state.data_summary,
-            current_voice(), True
-        )
+    # ---------------- Voice OFF: normal fast typing ----------------
+    if not voice_on:
+        with assistant_box:
+            thinking = st.empty()
+            thinking.caption("KAUTILYA is thinking...")
+
+            def plain_gen():
+                first = True
+                for piece in stream_groq(messages):
+                    if first:
+                        thinking.empty()
+                        first = False
+                    yield piece
+                    time.sleep(0.008)
+
+            response = st.write_stream(plain_gen())
+            thinking.empty()
+        if not isinstance(response, str):
+            response = "".join(str(r) for r in response)
+        st.session_state.messages.append({"role": "user", "content": shown})
+        st.session_state.messages.append({"role": "assistant", "content": response})
+        return
+
+    # ---------------- Voice ON ----------------
+    executor = ThreadPoolExecutor(max_workers=2)
+    buf = {"text": "", "done": False}
+
+    def collect():
+        """Background: receive the written answer as fast as Groq sends it."""
+        try:
+            for piece in stream_groq(messages):
+                buf["text"] += piece
+        finally:
+            buf["done"] = True
+
+    executor.submit(collect)
+    vfut = executor.submit(
+        voice_job, question, st.session_state.data_summary,
+        current_voice(), True
+    )
+
+    vs = {"played": False}
+    speed = {"cps": TYPING_CPS_WAITING}
+    typed = {"n": 0}
 
     def play_result(result):
-        """Show the player (autoplay) or remember why there is no audio."""
         vs["played"] = True
         data, script, err = result
         if data:
             st.session_state.last_briefing_audio = data
-            audio_slot.audio(data, format="audio/mp3", autoplay=True)
+            with audio_slot.container():
+                show_voice_button(data, autoplay=True)
+            # estimated length of the audio (48 kbps mp3 = 6000 bytes/second)
+            secs = max(len(data) / 6000.0, 5.0)
+            remaining = max(len(buf["text"]) - typed["n"], 1)
+            speed["cps"] = min(max(remaining / (secs * 0.92), 25.0), 250.0)
         else:
             st.session_state.voice_error = f"Voice briefing failed ({err})."
+            speed["cps"] = TYPING_CPS_FAST
 
     def try_play():
-        fut = vs["future"]
-        if fut is not None and not vs["played"] and fut.done():
+        if not vs["played"] and vfut.done():
             try:
-                result = fut.result()
+                result = vfut.result()
             except Exception as e:
                 result = (None, None, str(e))
             play_result(result)
@@ -573,17 +682,37 @@ def run_turn(question, display_text=None):
         thinking = st.empty()
         thinking.caption("KAUTILYA is thinking...")
 
-        def display_gen():
+        def paced_gen():
             first = True
-            for piece in stream_groq(messages):
-                if first:
-                    thinking.empty()
-                    first = False
-                yield piece
-                time.sleep(0.008)   # smooth typing effect
-                try_play()          # voice starts the moment it is ready
+            last = time.time()
+            carry = 0.0
+            while True:
+                try_play()
+                done = buf["done"]               # read BEFORE the length
+                avail = len(buf["text"]) - typed["n"]
+                now = time.time()
+                if avail <= 0:
+                    if done:
+                        break
+                    carry = 0.0
+                    last = now
+                    time.sleep(0.03)
+                    continue
+                carry += (now - last) * speed["cps"]
+                last = now
+                n = int(carry)
+                if n >= 1:
+                    n = min(n, avail)
+                    piece = buf["text"][typed["n"]: typed["n"] + n]
+                    typed["n"] += n
+                    carry -= n
+                    if first:
+                        thinking.empty()
+                        first = False
+                    yield piece
+                time.sleep(0.03)
 
-        response = st.write_stream(display_gen())
+        response = st.write_stream(paced_gen())
         thinking.empty()
 
     if not isinstance(response, str):
@@ -593,11 +722,11 @@ def run_turn(question, display_text=None):
     st.session_state.messages.append({"role": "assistant", "content": response})
 
     failed = response.startswith(("AI request failed", "None of the configured"))
-    if voice_on and not failed and not vs["played"]:
-        # text finished before the voice was ready: wait for it
+    if not failed and not vs["played"]:
+        # typing finished before the voice was ready: wait for it
         with st.spinner("Preparing voice briefing..."):
             try:
-                result = vs["future"].result(timeout=40)
+                result = vfut.result(timeout=40)
             except Exception as e:
                 result = (None, None, str(e))
         play_result(result)
@@ -913,9 +1042,7 @@ if st.session_state.df is not None:
 
         # Plays once after "Voice: ON" greeting or "Listen Again"
         if st.session_state.replay_audio:
-            st.audio(
-                st.session_state.replay_audio, format="audio/mp3", autoplay=True
-            )
+            show_voice_button(st.session_state.replay_audio, autoplay=True)
             st.session_state.replay_audio = None
 
         # Chat history
@@ -1020,7 +1147,7 @@ else:
         if st.button("Hear welcome message"):
             welcome_audio = safe_cached_tts(WELCOME_LINE, current_voice())
             if welcome_audio:
-                st.audio(welcome_audio, format="audio/mp3", autoplay=True)
+                show_voice_button(welcome_audio, autoplay=True)
             else:
                 st.info("Voice is not available right now.")
 
