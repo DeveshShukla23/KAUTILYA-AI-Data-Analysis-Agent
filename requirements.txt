@@ -4,6 +4,7 @@ pandas
 matplotlib
 seaborn
 plotly
-gtts
-openpyxl
+gTTS
 python-dotenv
+openpyxl
+xlrd
