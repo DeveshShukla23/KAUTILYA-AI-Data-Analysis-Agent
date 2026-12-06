@@ -7,6 +7,7 @@
 import os
 import re
 import io
+import asyncio
 import tempfile
 
 import streamlit as st
@@ -16,6 +17,13 @@ import seaborn as sns
 import plotly.express as px
 from groq import Groq, NotFoundError
 from gtts import gTTS
+
+# edge-tts = natural neural voices (primary). gTTS = backup if it fails.
+try:
+    import edge_tts
+    EDGE_AVAILABLE = True
+except ImportError:
+    EDGE_AVAILABLE = False
 
 # Voice INPUT is optional (needs a microphone on the machine running the app)
 try:
@@ -147,13 +155,44 @@ for key, value in defaults.items():
 # ============================================================
 # VOICE FUNCTIONS
 # ============================================================
-def text_to_audio_bytes(text):
+VOICE_OPTIONS = {
+    "Neerja (Indian English, female)": "en-IN-NeerjaNeural",
+    "Prabhat (Indian English, male)": "en-IN-PrabhatNeural",
+}
+
+
+async def _edge_tts_bytes(text, voice):
+    communicate = edge_tts.Communicate(text, voice, rate="+3%")
+    audio = bytearray()
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            audio.extend(chunk["data"])
+    return bytes(audio)
+
+
+def text_to_audio_bytes(text, voice="en-IN-NeerjaNeural"):
     """Convert text to MP3 bytes. Played in the user's browser via st.audio,
-    so it works on Streamlit Cloud (no pygame / server speakers needed)."""
+    so it works on Streamlit Cloud (no pygame / server speakers needed).
+    Tries natural neural voice first, then falls back to gTTS."""
+    clean_text = re.sub(r'[#*`_>|]', '', text).strip()[:1500]
+    if not clean_text:
+        return None
+
+    if EDGE_AVAILABLE:
+        try:
+            loop = asyncio.new_event_loop()
+            try:
+                data = loop.run_until_complete(_edge_tts_bytes(clean_text, voice))
+            finally:
+                loop.close()
+            if data:
+                return data
+        except Exception as e:
+            print(f"edge-tts failed, using gTTS: {e}")
+
     try:
-        clean_text = re.sub(r'[#*`_>|]', '', text)[:500]
         buffer = io.BytesIO()
-        gTTS(text=clean_text, lang='en', slow=False).write_to_fp(buffer)
+        gTTS(text=clean_text, lang='en', tld='co.in', slow=False).write_to_fp(buffer)
         return buffer.getvalue()
     except Exception as e:
         print(f"Voice output error: {e}")
@@ -285,22 +324,61 @@ def ask_kautilya(question, data_summary=None):
     ]
     messages.append({"role": "user", "content": user_message})
 
+    try:
+        return call_groq(messages, temperature=0.7, max_tokens=3000)
+    except Exception as e:
+        return f"AI request failed: {e}"
+
+
+def call_groq(messages, temperature=0.7, max_tokens=3000):
+    """Call Groq, trying each model in MODEL_CANDIDATES until one works."""
     for model in MODEL_CANDIDATES:
         try:
             response = client.chat.completions.create(
                 model=model,
                 messages=messages,
-                temperature=0.7,
-                max_tokens=3000
+                temperature=temperature,
+                max_tokens=max_tokens
             )
             return response.choices[0].message.content
         except NotFoundError:
             continue  # model retired or not available, try the next one
-        except Exception as e:
-            return f"AI request failed: {e}"
+    raise RuntimeError(
+        "None of the configured models are available on Groq. "
+        "Check console.groq.com/docs/models and update MODEL_CANDIDATES."
+    )
 
-    return ("None of the configured models are available on Groq. "
-            "Check console.groq.com/docs/models and update MODEL_CANDIDATES.")
+
+SPOKEN_PROMPT = """You are KAUTILYA, a sharp data analyst talking to a colleague on a call.
+Turn the written analysis below into a short spoken briefing.
+
+Rules:
+- Sound like a real person talking, not reading. Use contractions, short sentences, and simple everyday words.
+- Start with the single most important finding, straight away. No greeting, no "here is a summary".
+- Then give 2 or 3 insights that matter most and say WHY each one matters for the business.
+- End with one clear action to take next.
+- Round numbers the way people say them: "about 12 thousand", "nearly a third", "roughly 8 percent". Never read out decimals or long numbers.
+- Do not read column names, tables or lists. Explain the meaning instead.
+- Plain spoken text only: no markdown, no bullets, no symbols, no emojis.
+- Length: 90 to 130 words.
+"""
+
+
+def make_spoken_script(question, answer):
+    """Turn the written answer into a natural spoken briefing."""
+    try:
+        return call_groq(
+            [
+                {"role": "system", "content": SPOKEN_PROMPT},
+                {"role": "user", "content":
+                    f"User asked: {question[:300]}\n\nWritten analysis:\n{answer[:4000]}"},
+            ],
+            temperature=0.8,
+            max_tokens=1200
+        )
+    except Exception as e:
+        print(f"Spoken script failed: {e}")
+        return None
 
 
 def handle_question(question, display_text=None):
@@ -317,8 +395,16 @@ def handle_question(question, display_text=None):
         "content": response
     })
 
-    if st.session_state.get("voice_enabled", True):
-        st.session_state.last_audio = text_to_audio_bytes(response)
+    failed = response.startswith(("AI request failed", "None of the configured"))
+    if st.session_state.get("voice_enabled", False) and not failed:
+        with st.spinner("Preparing voice briefing..."):
+            script = make_spoken_script(display_text or question, response)
+            if not script:
+                script = response[:500]  # backup if summary step fails
+            voice = VOICE_OPTIONS.get(
+                st.session_state.get("voice_choice"), "en-IN-NeerjaNeural"
+            )
+            st.session_state.last_audio = text_to_audio_bytes(script, voice)
 
 
 # ============================================================
@@ -495,7 +581,14 @@ with st.sidebar:
     # Voice Settings
     st.markdown("### Voice Settings")
     voice_enabled = st.toggle(
-        "Enable Voice Output", value=True, key="voice_enabled"
+        "Enable Voice Briefing", value=False, key="voice_enabled"
+    )
+    st.selectbox(
+        "Voice:", list(VOICE_OPTIONS.keys()), key="voice_choice"
+    )
+    st.caption(
+        "When ON, KAUTILYA speaks a short natural briefing of each answer, "
+        "not the full text."
     )
 
     st.markdown("---")
