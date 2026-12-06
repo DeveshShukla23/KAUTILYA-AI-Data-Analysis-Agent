@@ -1,31 +1,28 @@
 # ============================================================
 # KAUTILYA — AI-Powered Data Analysis Agent
 # Built by: Devesh Shukla
-# Tech: Groq (LLaMA3) + Streamlit + Voice + Auto Analysis
+# Tech: Groq + Streamlit + Voice + Auto Analysis
 # ============================================================
+
+import os
+import re
+import io
+import tempfile
 
 import streamlit as st
 import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
 import plotly.express as px
-import os
-import re
-import tempfile
-from groq import Groq
+from groq import Groq, NotFoundError
+from gtts import gTTS
+
+# Voice INPUT is optional (needs a microphone on the machine running the app)
 try:
     import speech_recognition as sr
     VOICE_AVAILABLE = True
 except ImportError:
     VOICE_AVAILABLE = False
-from gtts import gTTS
-try:
-    import pygame
-    PYGAME_AVAILABLE = True
-except ImportError:
-    PYGAME_AVAILABLE = False
-import time
-import threading
 
 # ============================================================
 # PAGE CONFIGURATION
@@ -69,20 +66,6 @@ st.markdown("""
         padding: 1rem;
         text-align: center;
     }
-    .chat-message-user {
-        background: linear-gradient(135deg, #0f3460, #16213e);
-        border-left: 4px solid #e94560;
-        padding: 1rem;
-        border-radius: 10px;
-        margin: 0.5rem 0;
-    }
-    .chat-message-ai {
-        background: linear-gradient(135deg, #1a1a2e, #0f3460);
-        border-left: 4px solid #00d4ff;
-        padding: 1rem;
-        border-radius: 10px;
-        margin: 0.5rem 0;
-    }
     .insight-box {
         background: linear-gradient(135deg, #1a1a2e, #16213e);
         border: 1px solid #00d4ff;
@@ -114,86 +97,96 @@ try:
     load_dotenv()
 except ImportError:
     pass
-import os
 
-load_dotenv()
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+
+def get_api_key():
+    """Streamlit Cloud -> st.secrets. Local -> .env / environment."""
+    try:
+        return st.secrets["GROQ_API_KEY"]
+    except Exception:
+        return os.getenv("GROQ_API_KEY")
+
+
+GROQ_API_KEY = get_api_key()
+if not GROQ_API_KEY:
+    st.error(
+        "GROQ_API_KEY not found. On Streamlit Cloud add it in "
+        "Manage app > Settings > Secrets. Locally, put it in a .env file."
+    )
+    st.stop()
+
 client = Groq(api_key=GROQ_API_KEY)
+
+# Models are tried in this order. If Groq retires one (404),
+# the app automatically moves to the next. Optional: set GROQ_MODEL
+# in secrets/.env to force one model first.
+MODEL_CANDIDATES = [
+    m for m in [
+        os.getenv("GROQ_MODEL"),
+        "openai/gpt-oss-120b",
+        "qwen/qwen3.6-27b",
+        "openai/gpt-oss-20b",
+    ] if m
+]
 
 # ============================================================
 # SESSION STATE INITIALIZATION
 # ============================================================
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-if "df" not in st.session_state:
-    st.session_state.df = None
-if "data_summary" not in st.session_state:
-    st.session_state.data_summary = None
-if "file_name" not in st.session_state:
-    st.session_state.file_name = None
+defaults = {
+    "messages": [],
+    "df": None,
+    "data_summary": None,
+    "file_name": None,
+    "last_audio": None,
+}
+for key, value in defaults.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
+
+
 # ============================================================
 # VOICE FUNCTIONS
 # ============================================================
-def speak(text):
-    """Convert text to speech and play it"""
+def text_to_audio_bytes(text):
+    """Convert text to MP3 bytes. Played in the user's browser via st.audio,
+    so it works on Streamlit Cloud (no pygame / server speakers needed)."""
     try:
-        clean_text = re.sub(r'[#*`]', '', text)
-        clean_text = clean_text[:500]
-        
-        tts = gTTS(text=clean_text, lang='en', slow=False)
-        
-        with tempfile.NamedTemporaryFile(delete=False, 
-                                          suffix='.mp3') as fp:
-            temp_file = fp.name
-        
-        tts.save(temp_file)
-        
-        pygame.mixer.init()
-        pygame.mixer.music.load(temp_file)
-        pygame.mixer.music.play()
-        
-        while pygame.mixer.music.get_busy():
-            time.sleep(0.1)
-            
-        pygame.mixer.music.stop()
-        pygame.mixer.quit()
-        os.unlink(temp_file)
-        
+        clean_text = re.sub(r'[#*`_>|]', '', text)[:500]
+        buffer = io.BytesIO()
+        gTTS(text=clean_text, lang='en', slow=False).write_to_fp(buffer)
+        return buffer.getvalue()
     except Exception as e:
-        st.warning(f"Voice output error: {e}")
+        print(f"Voice output error: {e}")
+        return None
 
 
 def listen():
-    """Capture voice input and convert to text"""
+    """Capture voice input from the microphone of the machine running the app.
+    Works locally only. Returns (text, error)."""
+    if not VOICE_AVAILABLE:
+        return None, "Voice input is not installed on this server."
+
     recognizer = sr.Recognizer()
-    
     try:
         with sr.Microphone() as source:
             st.info("Listening... Speak now! (Hindi or English)")
             recognizer.adjust_for_ambient_noise(source, duration=1)
-            audio = recognizer.listen(source, timeout=10, 
-                                       phrase_time_limit=15)
-            
-        st.info("Processing your voice...")
-        
-        # Try Hindi first, then English
-        try:
-            text = recognizer.recognize_google(
-    audio, language="en-IN"
-)
-        except:
-            text = recognizer.recognize_google(
-                audio, language="en-IN"
-            )
-            
-        return text
-        
+            audio = recognizer.listen(source, timeout=10, phrase_time_limit=15)
     except sr.WaitTimeoutError:
-        return "Timeout: No speech detected. Please try again."
-    except sr.UnknownValueError:
-        return "Could not understand audio. Please try again."
-    except Exception as e:
-        return f"Microphone error: {str(e)}"
+        return None, "No speech detected. Please try again."
+    except Exception:
+        return None, ("Microphone not available here. Voice input works only "
+                      "when the app runs on your own computer.")
+
+    st.info("Processing your voice...")
+    for lang in ("hi-IN", "en-IN"):
+        try:
+            return recognizer.recognize_google(audio, language=lang), None
+        except sr.UnknownValueError:
+            continue
+        except Exception as e:
+            return None, f"Speech service error: {e}"
+    return None, "Could not understand audio. Please try again."
 
 
 # ============================================================
@@ -202,129 +195,151 @@ def listen():
 def load_data(file_path):
     """Load CSV or Excel file into DataFrame"""
     try:
-        if file_path.endswith('.csv'):
-            # Try different encodings
+        if file_path.lower().endswith('.csv'):
             for encoding in ['utf-8', 'latin-1', 'cp1252']:
                 try:
-                    df = pd.read_csv(file_path, encoding=encoding)
-                    return df
-                except:
+                    return pd.read_csv(file_path, encoding=encoding)
+                except UnicodeDecodeError:
                     continue
-        elif file_path.endswith(('.xlsx', '.xls')):
-            df = pd.read_excel(file_path)
-            return df
+            st.error("Could not read this CSV with any known encoding.")
+            return None
+        elif file_path.lower().endswith(('.xlsx', '.xls')):
+            return pd.read_excel(file_path)
+        else:
+            st.error("Unsupported file type.")
+            return None
     except Exception as e:
         st.error(f"Error loading file: {e}")
         return None
 
 
 def get_data_summary(df):
-    """Generate comprehensive data summary for AI context"""
+    """Generate data summary for AI context"""
     summary = f"""
     DATASET OVERVIEW:
     - Total Rows: {df.shape[0]}
     - Total Columns: {df.shape[1]}
     - Column Names: {list(df.columns)}
-    - Data Types: {df.dtypes.to_dict()}
-    
+    - Data Types: {df.dtypes.astype(str).to_dict()}
+
     STATISTICAL SUMMARY:
     {df.describe().to_string()}
-    
+
     MISSING VALUES:
     {df.isnull().sum().to_dict()}
-    
+
     SAMPLE DATA (First 3 rows):
     {df.head(3).to_string()}
     """
-    return summary
+    return summary[:8000]  # keep the prompt small for wide datasets
 
 
 # ============================================================
 # AI ANALYSIS FUNCTION
 # ============================================================
+SYSTEM_PROMPT = """You are KAUTILYA, an expert AI Data Analysis Agent.
+You are named after the ancient Indian strategist Chanakya (Kautilya).
+
+Your capabilities:
+- Expert data analyst with deep knowledge of statistics
+- Business intelligence specialist
+- You provide actionable insights, not just numbers
+- You explain complex findings in simple language
+- You suggest visualizations when relevant
+- You are precise, professional, and insightful
+
+When analyzing data:
+1. Always provide key findings first
+2. Explain what the numbers mean for business
+3. Highlight anomalies or interesting patterns
+4. Give actionable recommendations
+5. Keep responses clear and structured
+
+Response format:
+- Use bullet points for clarity
+- Bold important numbers
+- Keep responses concise but complete
+"""
+
+
 def ask_kautilya(question, data_summary=None):
-    """Send question to Groq AI and get response"""
-    
-    system_prompt = """You are KAUTILYA, an expert AI Data Analysis Agent. 
-    You are named after the ancient Indian strategist Chanakya (Kautilya).
-    
-    Your capabilities:
-    - Expert data analyst with deep knowledge of statistics
-    - Business intelligence specialist
-    - You provide actionable insights, not just numbers
-    - You explain complex findings in simple language
-    - You suggest visualizations when relevant
-    - You are precise, professional, and insightful
-    
-    When analyzing data:
-    1. Always provide key findings first
-    2. Explain what the numbers mean for business
-    3. Highlight anomalies or interesting patterns
-    4. Give actionable recommendations
-    5. Keep responses clear and structured
-    
-    Response format:
-    - Use bullet points for clarity
-    - Bold important numbers
-    - Keep responses concise but complete
-    """
-    
+    """Send question to Groq and return the answer"""
+
     if data_summary:
         user_message = f"""
         Dataset Information:
         {data_summary}
-        
+
         User Question: {question}
-        
+
         Please analyze and provide detailed insights.
         """
     else:
         user_message = question
-    
-    messages = [{"role": "user", "content": user_message}]
-    
-    # Add conversation history
-    for msg in st.session_state.messages[-6:]:
-        messages.insert(0, {
-            "role": msg["role"], 
-            "content": msg["content"]
-        })
-    
-    response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_message}
-        ],
-        temperature=0.7,
-        max_tokens=1500
-    )
-    
-    return response.choices[0].message.content
+
+    # system prompt + last 6 chat messages (in order) + new question
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    messages += [
+        {"role": m["role"], "content": m["content"]}
+        for m in st.session_state.messages[-6:]
+    ]
+    messages.append({"role": "user", "content": user_message})
+
+    for model in MODEL_CANDIDATES:
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=0.7,
+                max_tokens=3000
+            )
+            return response.choices[0].message.content
+        except NotFoundError:
+            continue  # model retired or not available, try the next one
+        except Exception as e:
+            return f"AI request failed: {e}"
+
+    return ("None of the configured models are available on Groq. "
+            "Check console.groq.com/docs/models and update MODEL_CANDIDATES.")
+
+
+def handle_question(question, display_text=None):
+    """Ask the AI, save to chat history, prepare voice output."""
+    with st.spinner("KAUTILYA is thinking..."):
+        response = ask_kautilya(question, st.session_state.data_summary)
+
+    st.session_state.messages.append({
+        "role": "user",
+        "content": display_text or question
+    })
+    st.session_state.messages.append({
+        "role": "assistant",
+        "content": response
+    })
+
+    if st.session_state.get("voice_enabled", True):
+        st.session_state.last_audio = text_to_audio_bytes(response)
 
 
 # ============================================================
 # AUTO VISUALIZATION FUNCTION
 # ============================================================
-def auto_visualize(df, viz_type, x_col=None, y_col=None):
+def auto_visualize(df, viz_type):
     """Generate automatic visualizations based on data"""
     fig = None
-    
+
     try:
         if viz_type == "Distribution":
-            numeric_cols = df.select_dtypes(
-                include=['number']
-            ).columns[:4]
-            fig, axes = plt.subplots(
-                1, len(numeric_cols), 
-                figsize=(15, 4)
-            )
+            numeric_cols = df.select_dtypes(include=['number']).columns[:4]
+            if len(numeric_cols) == 0:
+                return None
+            fig, axes = plt.subplots(1, len(numeric_cols), figsize=(15, 4))
             if len(numeric_cols) == 1:
                 axes = [axes]
             for i, col in enumerate(numeric_cols):
                 axes[i].hist(
-                    df[col].dropna(), 
-                    bins=30, 
+                    df[col].dropna(),
+                    bins=30,
                     color='#e94560',
                     edgecolor='white',
                     alpha=0.8
@@ -332,13 +347,9 @@ def auto_visualize(df, viz_type, x_col=None, y_col=None):
                 axes[i].set_title(f'{col}', color='white')
                 axes[i].set_facecolor('#1a1a2e')
                 axes[i].tick_params(colors='white')
-            plt.suptitle(
-                'Distribution Analysis', 
-                color='white', 
-                fontsize=14
-            )
+            plt.suptitle('Distribution Analysis', color='white', fontsize=14)
             fig.patch.set_facecolor('#1a1a2e')
-            
+
         elif viz_type == "Correlation Heatmap":
             numeric_df = df.select_dtypes(include=['number'])
             if len(numeric_df.columns) > 1:
@@ -351,18 +362,12 @@ def auto_visualize(df, viz_type, x_col=None, y_col=None):
                     ax=ax,
                     linewidths=0.5
                 )
-                ax.set_title(
-                    'Correlation Heatmap', 
-                    color='white', 
-                    fontsize=14
-                )
+                ax.set_title('Correlation Heatmap', color='white', fontsize=14)
                 fig.patch.set_facecolor('#1a1a2e')
                 ax.set_facecolor('#1a1a2e')
-                
+
         elif viz_type == "Top Categories":
-            cat_cols = df.select_dtypes(
-                include=['object']
-            ).columns
+            cat_cols = df.select_dtypes(include=['object']).columns
             if len(cat_cols) > 0:
                 col = cat_cols[0]
                 top_cats = df[col].value_counts().head(10)
@@ -378,7 +383,7 @@ def auto_visualize(df, viz_type, x_col=None, y_col=None):
                     paper_bgcolor='#1a1a2e',
                     font_color='white'
                 )
-                
+
         elif viz_type == "Missing Values":
             missing = df.isnull().sum()
             missing = missing[missing > 0]
@@ -397,13 +402,15 @@ def auto_visualize(df, viz_type, x_col=None, y_col=None):
                 )
             else:
                 st.success("No missing values found in dataset!")
-                
+
     except Exception as e:
         st.error(f"Visualization error: {e}")
-        
+
     return fig
+
+
 # ============================================================
-# SAMPLE DATA PATHS
+# SAMPLE DATA PATHS (CSV files must be in the repo root)
 # ============================================================
 SAMPLE_DATASETS = {
     "E-Commerce Order Details": "Order Details.csv",
@@ -416,9 +423,9 @@ SAMPLE_DATASETS = {
 st.markdown("""
 <div class="main-header">
     <h1>KAUTILYA</h1>
-    <p>AI-Powered Data Analysis Agent | 
+    <p>AI-Powered Data Analysis Agent |
     Named after Ancient Indian Strategist Chanakya</p>
-    <p>Upload your data • Ask questions • Get insights • 
+    <p>Upload your data • Ask questions • Get insights •
     Voice enabled</p>
 </div>
 """, unsafe_allow_html=True)
@@ -429,61 +436,70 @@ st.markdown("""
 with st.sidebar:
     st.markdown("## Control Panel")
     st.markdown("---")
-    
+
     # Data Source Selection
     st.markdown("### Data Source")
     data_source = st.radio(
         "Choose data source:",
         ["Upload Your File", "Use Sample Dataset"]
     )
-    
+
     if data_source == "Upload Your File":
         uploaded_file = st.file_uploader(
             "Upload CSV or Excel file",
             type=['csv', 'xlsx', 'xls'],
             help="Upload any CSV or Excel file for analysis"
         )
-        
-        if uploaded_file is not None:
+
+        # Load only when a NEW file is uploaded (not on every rerun)
+        if uploaded_file is not None and st.session_state.file_name != uploaded_file.name:
             with tempfile.NamedTemporaryFile(
                 delete=False,
                 suffix=os.path.splitext(uploaded_file.name)[1]
             ) as tmp_file:
                 tmp_file.write(uploaded_file.getvalue())
                 tmp_path = tmp_file.name
-            
-            df = load_data(tmp_path)
-            if df is not None:
-                st.session_state.df = df
+
+            df_new = load_data(tmp_path)
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+            if df_new is not None:
+                st.session_state.df = df_new
                 st.session_state.file_name = uploaded_file.name
-                st.session_state.data_summary = get_data_summary(df)
+                st.session_state.data_summary = get_data_summary(df_new)
+                st.session_state.messages = []
                 st.success(f"Loaded: {uploaded_file.name}")
-                
+
     else:
         selected_dataset = st.selectbox(
             "Choose sample dataset:",
             list(SAMPLE_DATASETS.keys())
         )
-        
+
         if st.button("Load Dataset"):
-         file_path = SAMPLE_DATASETS[selected_dataset]
-         df = load_data(file_path)
-         if df is not None:
-             st.session_state.df = df
-             st.session_state.file_name = selected_dataset
-             st.session_state.data_summary = get_data_summary(df)
-             st.session_state.messages = []  # Chat clear!
-             st.success(f"Loaded: {selected_dataset}")
-             st.rerun()
-    
-             st.markdown("---")
-    
+            file_path = SAMPLE_DATASETS[selected_dataset]
+            df_new = load_data(file_path)
+            if df_new is not None:
+                st.session_state.df = df_new
+                st.session_state.file_name = selected_dataset
+                st.session_state.data_summary = get_data_summary(df_new)
+                st.session_state.messages = []
+                st.success(f"Loaded: {selected_dataset}")
+                st.rerun()
+
+    st.markdown("---")
+
     # Voice Settings
     st.markdown("### Voice Settings")
-    voice_enabled = st.toggle("Enable Voice Output", value=True)
-    
+    voice_enabled = st.toggle(
+        "Enable Voice Output", value=True, key="voice_enabled"
+    )
+
     st.markdown("---")
-    
+
     # Quick Questions
     st.markdown("### Quick Questions")
     quick_questions = [
@@ -494,155 +510,104 @@ with st.sidebar:
         "Which columns have missing values?",
         "What is the correlation between variables?"
     ]
-    
-    for q in quick_questions:
-      if st.button(q, key=f"quick_{q[:20]}"):
-        if st.session_state.df is not None:
-            with st.spinner("KAUTILYA is thinking..."):
-                response = ask_kautilya(
-                    q,
-                    st.session_state.data_summary
-                )
-            st.session_state.messages.append({
-                "role": "user",
-                "content": q
-            })
-            st.session_state.messages.append({
-                "role": "assistant",
-                "content": response
-            })
-            st.rerun()
-        else:
-            st.warning("Please load a dataset first!")
+
+    for i, q in enumerate(quick_questions):
+        if st.button(q, key=f"quick_{i}"):
+            if st.session_state.df is not None:
+                handle_question(q)
+                st.rerun()
+            else:
+                st.warning("Please load a dataset first!")
 
 # ============================================================
 # MAIN CONTENT AREA
 # ============================================================
 if st.session_state.df is not None:
     df = st.session_state.df
-    
+
     # Dataset Metrics
     st.markdown("### Dataset Overview")
     col1, col2, col3, col4 = st.columns(4)
-    
+
     with col1:
         st.metric("Total Rows", f"{df.shape[0]:,}")
     with col2:
         st.metric("Total Columns", df.shape[1])
     with col3:
-        st.metric("Missing Values", 
-                  f"{df.isnull().sum().sum():,}")
+        st.metric("Missing Values", f"{df.isnull().sum().sum():,}")
     with col4:
-        numeric_cols = len(df.select_dtypes(
-            include=['number']
-        ).columns)
-        st.metric("Numeric Columns", numeric_cols)
-    
+        numeric_cols_count = len(df.select_dtypes(include=['number']).columns)
+        st.metric("Numeric Columns", numeric_cols_count)
+
     st.markdown("---")
-    
+
     # Tabs
     tab1, tab2, tab3 = st.tabs([
         "Chat with KAUTILYA",
-        "Auto Visualizations", 
+        "Auto Visualizations",
         "Data Explorer"
     ])
-    
+
     # --------------------------------------------------------
     # TAB 1 — CHAT
     # --------------------------------------------------------
     with tab1:
         st.markdown("### Ask KAUTILYA Anything")
-        
+
         # Display chat history
         for message in st.session_state.messages:
-            if message["role"] == "user":
-                with st.chat_message("user"):
-                    st.markdown(message["content"])
-            else:
-                with st.chat_message("assistant"):
-                    st.markdown(message["content"])
-        
+            with st.chat_message(message["role"]):
+                st.markdown(message["content"])
+
+        # Play voice reply once (in the visitor's browser)
+        if st.session_state.last_audio:
+            st.audio(
+                st.session_state.last_audio,
+                format="audio/mp3",
+                autoplay=True
+            )
+            st.session_state.last_audio = None
+
         # Input Methods
         col_text, col_voice = st.columns([3, 1])
-        
+
         with col_text:
             user_input = st.text_input(
                 "Type your question here...",
                 placeholder="e.g. What are the top selling products?",
                 key="text_input"
             )
-        
+
         with col_voice:
             st.markdown("<br>", unsafe_allow_html=True)
             voice_btn = st.button("Speak")
 
-      # Handle voice input
+        # Handle voice input
         if voice_btn:
-            with st.spinner("Listening..."):
-                voice_text = listen()
-            if voice_text and "error" not in voice_text.lower() and "timeout" not in voice_text.lower():
-                st.success(f"You said: {voice_text}")
-                with st.spinner("KAUTILYA is thinking..."):
-                    response = ask_kautilya(
-                        voice_text,
-                        st.session_state.data_summary
-                    )
-                st.session_state.messages.append({
-                    "role": "user",
-                    "content": voice_text
-                })
-                st.session_state.messages.append({
-                    "role": "assistant",
-                    "content": response
-                })
-                if voice_enabled:
-                    threading.Thread(
-                        target=speak,
-                        args=(response,),
-                        daemon=True
-                    ).start()
-                st.rerun()
+            voice_text, voice_error = listen()
+            if voice_error:
+                st.error(voice_error)
             else:
-                st.error(voice_text)  
-        # Handle quick questions
-        if hasattr(st.session_state, 'quick_question'):
-            user_input = st.session_state.quick_question
-            del st.session_state.quick_question
-        
-        # Process input
+                st.success(f"You said: {voice_text}")
+                handle_question(voice_text)
+                st.rerun()
+
+        # Buttons
         col_send, col_auto = st.columns(2)
-        
+
         with col_send:
             send_btn = st.button("Ask KAUTILYA")
-        
+
         with col_auto:
             auto_btn = st.button("Auto Analyze Dataset")
-        
-        if send_btn and user_input:
-            with st.spinner("KAUTILYA is thinking..."):
-                response = ask_kautilya(
-                    user_input,
-                    st.session_state.data_summary
-                )
-            
-            st.session_state.messages.append({
-                "role": "user",
-                "content": user_input
-            })
-            st.session_state.messages.append({
-                "role": "assistant", 
-                "content": response
-            })
-            
-            if voice_enabled:
-                threading.Thread(
-                    target=speak, 
-                    args=(response,),
-                    daemon=True
-                ).start()
-            
-            st.rerun()
-        
+
+        if send_btn:
+            if user_input.strip():
+                handle_question(user_input.strip())
+                st.rerun()
+            else:
+                st.warning("Type a question first.")
+
         if auto_btn:
             auto_question = """
             Please perform a complete analysis of this dataset:
@@ -652,46 +617,28 @@ if st.session_state.df is not None:
             4. Top 5 business insights
             5. Recommendations based on the data
             """
-            with st.spinner(" KAUTILYA is analyzing..."):
-                response = ask_kautilya(
-                    auto_question,
-                    st.session_state.data_summary
-                )
-            
-            st.session_state.messages.append({
-                "role": "user",
-                "content": "Perform complete auto analysis"
-            })
-            st.session_state.messages.append({
-                "role": "assistant",
-                "content": response
-            })
-            
-            if voice_enabled:
-                threading.Thread(
-                    target=speak,
-                    args=(response,),
-                    daemon=True
-                ).start()
-            
+            handle_question(
+                auto_question,
+                display_text="Perform complete auto analysis"
+            )
             st.rerun()
-    
+
     # --------------------------------------------------------
     # TAB 2 — VISUALIZATIONS
     # --------------------------------------------------------
     with tab2:
         st.markdown("### Auto Visualizations")
-        
+
         viz_type = st.selectbox(
             "Select Visualization Type:",
             [
                 "Distribution",
-                "Correlation Heatmap", 
+                "Correlation Heatmap",
                 "Top Categories",
                 "Missing Values"
             ]
         )
-        
+
         if st.button("Generate Visualization"):
             with st.spinner("Generating..."):
                 fig = auto_visualize(df, viz_type)
@@ -700,39 +647,34 @@ if st.session_state.df is not None:
                         st.plotly_chart(fig, use_container_width=True)
                     else:
                         st.pyplot(fig)
-                        plt.close()
-                else:
-                    st.info("This visualization is not available for current dataset. Try another type!")
-    
+                        plt.close(fig)
+                elif viz_type != "Missing Values":
+                    st.info(
+                        "This visualization is not available for the "
+                        "current dataset. Try another type!"
+                    )
+
     # --------------------------------------------------------
     # TAB 3 — DATA EXPLORER
     # --------------------------------------------------------
     with tab3:
-        st.markdown("###  Data Explorer")
-        
+        st.markdown("### Data Explorer")
+
         col_a, col_b = st.columns(2)
-        
+
         with col_a:
-            st.markdown("####  Dataset Preview")
-            rows_to_show = st.slider(
-                "Number of rows:", 5, 50, 10
-            )
-            st.dataframe(
-                df.head(rows_to_show),
-                use_container_width=True
-            )
-        
+            st.markdown("#### Dataset Preview")
+            rows_to_show = st.slider("Number of rows:", 5, 50, 10)
+            st.dataframe(df.head(rows_to_show), use_container_width=True)
+
         with col_b:
-            st.markdown("####  Statistical Summary")
-            st.dataframe(
-                df.describe(),
-                use_container_width=True
-            )
-        
-        st.markdown("####  Column Information")
+            st.markdown("#### Statistical Summary")
+            st.dataframe(df.describe(), use_container_width=True)
+
+        st.markdown("#### Column Information")
         col_info = pd.DataFrame({
             'Column': df.columns,
-            'Data Type': df.dtypes.values,
+            'Data Type': df.dtypes.astype(str).values,
             'Non-Null Count': df.count().values,
             'Null Count': df.isnull().sum().values,
             'Unique Values': df.nunique().values
@@ -744,7 +686,7 @@ else:
     # WELCOME SCREEN
     # --------------------------------------------------------
     st.markdown("""
-    <div class="insight-box" style="text-align: center; 
+    <div class="insight-box" style="text-align: center;
     padding: 3rem;">
         <h2 style="color: #e94560;">
          Welcome to KAUTILYA</h2>
@@ -759,11 +701,11 @@ else:
         </p>
     </div>
     """, unsafe_allow_html=True)
-    
+
     # Feature Cards
     st.markdown("<br>", unsafe_allow_html=True)
     col1, col2, col3, col4 = st.columns(4)
-    
+
     with col1:
         st.markdown("""
         <div class="metric-card">
@@ -772,25 +714,25 @@ else:
             <p style="color:#a8b2d8">CSV & Excel support with auto encoding detection</p>
         </div>
         """, unsafe_allow_html=True)
-    
+
     with col2:
         st.markdown("""
         <div class="metric-card">
             <h3></h3>
             <h4 style="color:#e94560">Voice Enabled</h4>
-            <p style="color:#a8b2d8">Speak in Hindi or English — KAUTILYA understands</p>
+            <p style="color:#a8b2d8">Spoken answers in the browser. Voice input on local runs</p>
         </div>
         """, unsafe_allow_html=True)
-    
+
     with col3:
         st.markdown("""
         <div class="metric-card">
             <h3></h3>
             <h4 style="color:#e94560">AI Powered</h4>
-            <p style="color:#a8b2d8">Groq LLaMA3 — fastest AI inference available</p>
+            <p style="color:#a8b2d8">Groq — fast open-model inference</p>
         </div>
         """, unsafe_allow_html=True)
-    
+
     with col4:
         st.markdown("""
         <div class="metric-card">
@@ -806,8 +748,8 @@ else:
 st.markdown("---")
 st.markdown("""
 <div style="text-align: center; color: #a8b2d8; padding: 1rem;">
-    <p> <strong>KAUTILYA</strong> — AI Data Analysis Agent | 
-    Built by <strong>Devesh Shukla</strong> | 
-    Powered by <strong>Groq LLaMA3</strong></p>
+    <p> <strong>KAUTILYA</strong> — AI Data Analysis Agent |
+    Built by <strong>Devesh Shukla</strong> |
+    Powered by <strong>Groq</strong></p>
 </div>
 """, unsafe_allow_html=True)
