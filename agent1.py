@@ -150,7 +150,9 @@ defaults = {
     "file_name": None,
     "last_audio": None,
     "voice_error": None,
-    "greeting_audio": None,
+    "replay_audio": None,
+    "last_briefing_audio": None,
+    "voice_enabled": False,
     "question_count": 0,
 }
 for key, value in defaults.items():
@@ -184,35 +186,17 @@ CLOSING_LINES = [
 # Public-deployment protection: limit questions per visitor session
 MAX_QUESTIONS_PER_SESSION = 30
 
-# Added to the AI instructions only when voice is ON. The AI writes the
-# spoken briefing FIRST, so the voice can start while the report is typing.
-VOICE_ADDON = """
-
-IMPORTANT FORMAT (voice mode is ON):
-Start your reply with a short spoken briefing, wrapped exactly like this:
-[SPOKEN]
-...90 to 120 words...
-[/SPOKEN]
-Then write the full detailed written analysis as usual.
-
-Rules for the spoken part:
-- Talk like a real person speaking to a colleague: contractions, short sentences, simple words.
-- Start straight with the most important finding. No greeting.
-- Give 2 or 3 insights and say why each one matters for the business, then one clear action.
-- Round numbers the way people say them ("about 12 thousand", "nearly a third").
-- No lists, tables, markdown, symbols or emojis. Do not read out column names.
-- Do NOT add a goodbye or sign-off line. One is added automatically.
-- The spoken part and the written analysis must agree on every number.
-"""
-
-VOICE_OPTIONS = {
-    "Neerja (Indian English, female)": "en-IN-NeerjaNeural",
-    "Prabhat (Indian English, male)": "en-IN-PrabhatNeural",
-}
+# KAUTILYA's voice: a deep, calm Indian-English male voice.
+# Other male options: "en-GB-RyanNeural" (British), "en-US-GuyNeural" (American)
+KAUTILYA_VOICE = "en-IN-PrabhatNeural"
+KAUTILYA_PITCH = "-8Hz"    # lower = deeper voice (try -12Hz for deeper)
+KAUTILYA_RATE = "-4%"      # slower = more serious and authoritative
 
 
 async def _edge_tts_bytes(text, voice):
-    communicate = edge_tts.Communicate(text, voice, rate="+3%")
+    communicate = edge_tts.Communicate(
+        text, voice, rate=KAUTILYA_RATE, pitch=KAUTILYA_PITCH
+    )
     audio = bytearray()
     async for chunk in communicate.stream():
         if chunk["type"] == "audio":
@@ -266,17 +250,7 @@ def safe_cached_tts(text, voice):
 
 
 def current_voice():
-    return VOICE_OPTIONS.get(
-        st.session_state.get("voice_choice"), "en-IN-NeerjaNeural"
-    )
-
-
-def on_voice_toggle():
-    """Runs when the voice toggle is clicked: greet if it was switched ON."""
-    if st.session_state.get("voice_enabled"):
-        st.session_state.greeting_audio = safe_cached_tts(
-            VOICE_ON_LINE, current_voice()
-        )
+    return KAUTILYA_VOICE
 
 
 def listen():
@@ -381,7 +355,7 @@ Response format:
 """
 
 
-def build_messages(question, data_summary=None, voice_mode=False):
+def build_messages(question, data_summary=None):
     """system prompt + last 6 chat messages (in order) + new question"""
     if data_summary:
         user_message = f"""
@@ -395,8 +369,7 @@ def build_messages(question, data_summary=None, voice_mode=False):
     else:
         user_message = question
 
-    system = SYSTEM_PROMPT + (VOICE_ADDON if voice_mode else "")
-    messages = [{"role": "system", "content": system}]
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     messages += [
         {"role": m["role"], "content": m["content"]}
         for m in st.session_state.messages[-6:]
@@ -479,6 +452,7 @@ Rules:
 - Round numbers the way people say them: "about 12 thousand", "nearly a third", "roughly 8 percent". Never read out decimals or long numbers.
 - Do not read column names, tables or lists. Explain the meaning instead.
 - Plain spoken text only: no markdown, no bullets, no symbols, no emojis.
+- Do NOT add a goodbye or sign-off line. One is added automatically.
 - Length: 90 to 130 words.
 """
 
@@ -496,15 +470,26 @@ def clean_for_speech(text, max_words=170):
     return cut[:last_stop + 1] if last_stop > 200 else cut
 
 
-def make_spoken_script(question, answer):
-    """Turn the written answer into a short natural spoken briefing.
-    Returns (script, error)."""
+def make_spoken_script(question, material, from_data=False):
+    """Make a short natural spoken briefing. Returns (script, error).
+    from_data=True: built from the dataset summary (can run in parallel with
+    the written answer). from_data=False: built from a finished written answer."""
+    if from_data:
+        content = (
+            f"User asked: {question[:300]}\n\n"
+            f"Dataset information (use ONLY facts from here, never invent numbers):\n"
+            f"{material[:4000]}"
+        )
+    else:
+        content = (
+            f"User asked: {question[:300]}\n\n"
+            f"Written analysis:\n{material[:4000]}"
+        )
     try:
         script = call_groq(
             [
                 {"role": "system", "content": SPOKEN_PROMPT},
-                {"role": "user", "content":
-                    f"User asked: {question[:300]}\n\nWritten analysis:\n{answer[:4000]}"},
+                {"role": "user", "content": content},
             ],
             temperature=0.8,
             max_tokens=3000
@@ -514,39 +499,29 @@ def make_spoken_script(question, answer):
         return None, str(e)
 
 
-def split_spoken_stream(raw, on_spoken):
-    """Hides the [SPOKEN]...[/SPOKEN] part from the screen, sends it to
-    on_spoken() as soon as it is complete, and passes the written report on."""
-    buf = ""
-    body = False
-    for piece in raw:
-        if body:
-            yield piece
-            continue
-        buf += piece
-        stripped = buf.lstrip()
-        if "[/SPOKEN]" in buf:
-            head, tail = buf.split("[/SPOKEN]", 1)
-            on_spoken(head.replace("[SPOKEN]", "").strip())
-            body = True
-            tail = tail.lstrip()
-            if tail:
-                yield tail
-        elif len(stripped) >= 12 and not stripped.startswith("[SPOKEN]"):
-            body = True          # model ignored the format: just show it
-            yield buf
-        elif len(buf) > 2500:
-            body = True          # closing tag never came: show everything
-            yield buf.replace("[SPOKEN]", "")
-    if not body and buf:
-        yield buf.replace("[SPOKEN]", "").replace("[/SPOKEN]", "")
+def voice_job(question, material, voice, from_data):
+    """Background job (no Streamlit calls here): spoken script -> audio.
+    Returns (audio_bytes, script, error)."""
+    t0 = time.time()
+    script, err = make_spoken_script(question, material, from_data=from_data)
+    if not script:
+        return None, None, err or "empty summary"
+    t1 = time.time()
+    script = script + " " + random.choice(CLOSING_LINES)
+    data = text_to_audio_bytes(script, voice)
+    print(f"[voice] script {t1 - t0:.1f}s, audio {time.time() - t1:.1f}s")
+    if not data:
+        return None, script, "audio could not be generated"
+    return data, script, None
 
 
 def run_turn(question, display_text=None):
-    """One chat turn: stream the written answer like typing and, if voice is
-    ON, start speaking a short briefing while the report is still writing."""
+    """One chat turn: stream the written answer like typing. If voice is ON,
+    a background job makes the spoken briefing at the same time, and it starts
+    playing as soon as it is ready, while the report is still typing."""
     shown = display_text or question
     st.session_state.voice_error = None
+    st.session_state.last_briefing_audio = None
 
     with st.chat_message("user"):
         st.markdown(shown)
@@ -561,55 +536,52 @@ def run_turn(question, display_text=None):
     st.session_state.question_count += 1
 
     voice_on = st.session_state.get("voice_enabled", False)
-    voice = current_voice()
-    messages = build_messages(
-        question, st.session_state.data_summary, voice_mode=voice_on
-    )
+    messages = build_messages(question, st.session_state.data_summary)
 
     assistant_box = st.chat_message("assistant")
     audio_slot = st.empty()          # the audio player appears here
     executor = ThreadPoolExecutor(max_workers=1)
-    vs = {"future": None, "played": False, "failed": False}
+    vs = {"future": None, "played": False}
 
-    def on_spoken(text):
-        """Spoken briefing is ready: make the audio in the background."""
-        if not text.strip():
-            return
-        script = clean_for_speech(text, 140) + " " + random.choice(CLOSING_LINES)
-        vs["future"] = executor.submit(text_to_audio_bytes, script, voice)
+    if voice_on:
+        # starts NOW, in parallel with the written answer
+        vs["future"] = executor.submit(
+            voice_job, question, st.session_state.data_summary,
+            current_voice(), True
+        )
 
-    def play_audio(data):
+    def play_result(result):
+        """Show the player (autoplay) or remember why there is no audio."""
         vs["played"] = True
+        data, script, err = result
         if data:
+            st.session_state.last_briefing_audio = data
             audio_slot.audio(data, format="audio/mp3", autoplay=True)
         else:
-            vs["failed"] = True
+            st.session_state.voice_error = f"Voice briefing failed ({err})."
 
     def try_play():
-        """Called while the text is typing: start the audio as soon as ready."""
         fut = vs["future"]
         if fut is not None and not vs["played"] and fut.done():
             try:
-                data = fut.result()
-            except Exception:
-                data = None
-            play_audio(data)
+                result = fut.result()
+            except Exception as e:
+                result = (None, None, str(e))
+            play_result(result)
 
     with assistant_box:
         thinking = st.empty()
         thinking.caption("KAUTILYA is thinking...")
 
         def display_gen():
-            raw = stream_groq(messages)
-            src = split_spoken_stream(raw, on_spoken) if voice_on else raw
             first = True
-            for piece in src:
+            for piece in stream_groq(messages):
                 if first:
                     thinking.empty()
                     first = False
                 yield piece
                 time.sleep(0.008)   # smooth typing effect
-                try_play()
+                try_play()          # voice starts the moment it is ready
 
         response = st.write_stream(display_gen())
         thinking.empty()
@@ -621,29 +593,14 @@ def run_turn(question, display_text=None):
     st.session_state.messages.append({"role": "assistant", "content": response})
 
     failed = response.startswith(("AI request failed", "None of the configured"))
-    if voice_on and not failed:
-        if vs["future"] is None:
-            # Model did not give a spoken part: make the summary now (backup)
-            with st.spinner("Preparing voice briefing..."):
-                script, err = make_spoken_script(shown, response)
-                if script:
-                    script += " " + random.choice(CLOSING_LINES)
-                    play_audio(text_to_audio_bytes(script, voice))
-                else:
-                    st.session_state.voice_error = (
-                        f"Could not create the voice summary ({err})."
-                    )
-        elif not vs["played"]:
-            # Text finished before the audio was ready: wait for it
-            with st.spinner("Preparing voice briefing..."):
-                try:
-                    data = vs["future"].result(timeout=30)
-                except Exception:
-                    data = None
-            play_audio(data)
-
-        if vs["failed"] and not st.session_state.voice_error:
-            st.session_state.voice_error = "Voice audio could not be generated."
+    if voice_on and not failed and not vs["played"]:
+        # text finished before the voice was ready: wait for it
+        with st.spinner("Preparing voice briefing..."):
+            try:
+                result = vs["future"].result(timeout=40)
+            except Exception as e:
+                result = (None, None, str(e))
+        play_result(result)
 
     executor.shutdown(wait=False)
 
@@ -823,27 +780,6 @@ with st.sidebar:
 
     st.markdown("---")
 
-    # Voice Settings
-    st.markdown("### Voice Settings")
-    voice_enabled = st.toggle(
-        "Enable Voice Briefing", value=False, key="voice_enabled",
-        on_change=on_voice_toggle
-    )
-    if st.session_state.get("greeting_audio"):
-        st.audio(
-            st.session_state.greeting_audio, format="audio/mp3", autoplay=True
-        )
-        st.session_state.greeting_audio = None
-    st.selectbox(
-        "Voice:", list(VOICE_OPTIONS.keys()), key="voice_choice"
-    )
-    st.caption(
-        "When ON, KAUTILYA speaks a short natural briefing of each answer, "
-        "not the full text."
-    )
-
-    st.markdown("---")
-
     # Quick Questions
     st.markdown("### Quick Questions")
     quick_questions = [
@@ -902,18 +838,56 @@ if st.session_state.df is not None:
     if view == "Chat with KAUTILYA":
         st.markdown("### Ask KAUTILYA Anything")
 
-        col_auto, col_voice, col_clear = st.columns(3)
-        with col_auto:
+        # Toolbar: Auto Analyze | Voice ON/OFF | Listen Again | Clear (| Speak)
+        cols = st.columns(5 if VOICE_AVAILABLE else 4)
+        with cols[0]:
             auto_btn = st.button("Auto Analyze Dataset")
-        with col_voice:
-            voice_btn = st.button("Speak")
-        with col_clear:
+        with cols[1]:
+            voice_toggle_btn = st.button(
+                "Voice: ON" if st.session_state.voice_enabled else "Voice: OFF",
+                key="voice_toggle_btn"
+            )
+        with cols[2]:
+            replay_btn = st.button("Listen Again")
+        with cols[3]:
             clear_btn = st.button("Clear Chat")
+        voice_btn = False
+        if VOICE_AVAILABLE:
+            with cols[4]:
+                voice_btn = st.button("Speak")
 
         if clear_btn:
             st.session_state.messages = []
-            st.session_state.last_audio = None
+            st.session_state.last_briefing_audio = None
             st.rerun()
+
+        if voice_toggle_btn:
+            st.session_state.voice_enabled = not st.session_state.voice_enabled
+            if st.session_state.voice_enabled:
+                st.session_state.replay_audio = safe_cached_tts(
+                    VOICE_ON_LINE, current_voice()
+                )
+            st.rerun()
+
+        if replay_btn:
+            audio = st.session_state.last_briefing_audio
+            msgs = st.session_state.messages
+            if audio is None and len(msgs) >= 2:
+                # no saved briefing (voice was OFF): make one from the last answer
+                with st.spinner("Preparing voice briefing..."):
+                    audio, _, err = voice_job(
+                        msgs[-2]["content"], msgs[-1]["content"],
+                        current_voice(), False
+                    )
+                if audio:
+                    st.session_state.last_briefing_audio = audio
+                else:
+                    st.error(f"Voice briefing failed ({err}).")
+            if audio:
+                st.session_state.replay_audio = audio
+                st.rerun()
+            elif len(msgs) < 2:
+                st.info("Ask a question first, then I can read out a briefing.")
 
         if auto_btn:
             auto_question = """
@@ -936,6 +910,13 @@ if st.session_state.df is not None:
             else:
                 st.session_state.pending_question = (voice_text, None)
                 st.rerun()
+
+        # Plays once after "Voice: ON" greeting or "Listen Again"
+        if st.session_state.replay_audio:
+            st.audio(
+                st.session_state.replay_audio, format="audio/mp3", autoplay=True
+            )
+            st.session_state.replay_audio = None
 
         # Chat history
         for message in st.session_state.messages:
