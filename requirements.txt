@@ -8,3 +8,4 @@ gTTS
 python-dotenv
 openpyxl
 xlrd
+edge-tts
