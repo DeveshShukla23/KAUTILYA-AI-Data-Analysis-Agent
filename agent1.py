@@ -7,6 +7,7 @@
 import os
 import re
 import io
+import time
 import asyncio
 import tempfile
 
@@ -146,6 +147,7 @@ defaults = {
     "data_summary": None,
     "file_name": None,
     "last_audio": None,
+    "voice_error": None,
 }
 for key, value in defaults.items():
     if key not in st.session_state:
@@ -301,9 +303,8 @@ Response format:
 """
 
 
-def ask_kautilya(question, data_summary=None):
-    """Send question to Groq and return the answer"""
-
+def build_messages(question, data_summary=None):
+    """system prompt + last 6 chat messages (in order) + new question"""
     if data_summary:
         user_message = f"""
         Dataset Information:
@@ -316,22 +317,24 @@ def ask_kautilya(question, data_summary=None):
     else:
         user_message = question
 
-    # system prompt + last 6 chat messages (in order) + new question
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     messages += [
         {"role": m["role"], "content": m["content"]}
         for m in st.session_state.messages[-6:]
     ]
     messages.append({"role": "user", "content": user_message})
+    return messages
 
-    try:
-        return call_groq(messages, temperature=0.7, max_tokens=3000)
-    except Exception as e:
-        return f"AI request failed: {e}"
+
+NO_MODEL_MSG = (
+    "None of the configured models are available on Groq. "
+    "Check console.groq.com/docs/models and update MODEL_CANDIDATES."
+)
 
 
 def call_groq(messages, temperature=0.7, max_tokens=3000):
-    """Call Groq, trying each model in MODEL_CANDIDATES until one works."""
+    """Normal (non-streaming) call. Tries each model until one gives text."""
+    last_error = None
     for model in MODEL_CANDIDATES:
         try:
             response = client.chat.completions.create(
@@ -340,13 +343,51 @@ def call_groq(messages, temperature=0.7, max_tokens=3000):
                 temperature=temperature,
                 max_tokens=max_tokens
             )
-            return response.choices[0].message.content
+            text = (response.choices[0].message.content or "").strip()
+            if text:
+                return text
+            last_error = f"{model} returned empty text"
         except NotFoundError:
-            continue  # model retired or not available, try the next one
-    raise RuntimeError(
-        "None of the configured models are available on Groq. "
-        "Check console.groq.com/docs/models and update MODEL_CANDIDATES."
-    )
+            last_error = f"{model} not available"
+            continue
+    raise RuntimeError(last_error or NO_MODEL_MSG)
+
+
+def stream_groq(messages, on_first_token=None, temperature=0.7, max_tokens=3000):
+    """Streaming call: yields the answer piece by piece (typing effect)."""
+    for model in MODEL_CANDIDATES:
+        try:
+            stream = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                stream=True
+            )
+        except NotFoundError:
+            continue  # model retired, try the next one
+        except Exception as e:
+            yield f"AI request failed: {e}"
+            return
+
+        first = True
+        try:
+            for chunk in stream:
+                if not chunk.choices:
+                    continue
+                piece = chunk.choices[0].delta.content
+                if piece:
+                    if first:
+                        first = False
+                        if on_first_token:
+                            on_first_token()
+                    yield piece
+                    time.sleep(0.008)  # small pause = smooth typing effect
+        except Exception as e:
+            yield f"\n\nAI request failed: {e}"
+        return
+
+    yield NO_MODEL_MSG
 
 
 SPOKEN_PROMPT = """You are KAUTILYA, a sharp data analyst talking to a colleague on a call.
@@ -364,47 +405,78 @@ Rules:
 """
 
 
+def clean_for_speech(text, max_words=170):
+    """Remove markdown and hard-limit the length so it never becomes a long reading."""
+    text = re.sub(r'(?m)^\s*([-•]|\d+[.)])\s+', '', text)
+    text = re.sub(r'[#*`_>|]', ' ', text)
+    text = re.sub(r'\s+', ' ', text).strip()
+    words = text.split()
+    if len(words) <= max_words:
+        return text
+    cut = " ".join(words[:max_words])
+    last_stop = max(cut.rfind(". "), cut.rfind("? "), cut.rfind("! "))
+    return cut[:last_stop + 1] if last_stop > 200 else cut
+
+
 def make_spoken_script(question, answer):
-    """Turn the written answer into a natural spoken briefing."""
+    """Turn the written answer into a short natural spoken briefing.
+    Returns (script, error)."""
     try:
-        return call_groq(
+        script = call_groq(
             [
                 {"role": "system", "content": SPOKEN_PROMPT},
                 {"role": "user", "content":
                     f"User asked: {question[:300]}\n\nWritten analysis:\n{answer[:4000]}"},
             ],
             temperature=0.8,
-            max_tokens=1200
+            max_tokens=3000
         )
+        return clean_for_speech(script), None
     except Exception as e:
-        print(f"Spoken script failed: {e}")
-        return None
+        return None, str(e)
 
 
-def handle_question(question, display_text=None):
-    """Ask the AI, save to chat history, prepare voice output."""
-    with st.spinner("KAUTILYA is thinking..."):
-        response = ask_kautilya(question, st.session_state.data_summary)
+def run_turn(question, display_text=None):
+    """One chat turn: show the question, stream the answer like typing,
+    save to history, then prepare the short voice briefing (if voice is ON)."""
+    shown = display_text or question
+    st.session_state.voice_error = None
 
-    st.session_state.messages.append({
-        "role": "user",
-        "content": display_text or question
-    })
-    st.session_state.messages.append({
-        "role": "assistant",
-        "content": response
-    })
+    with st.chat_message("user"):
+        st.markdown(shown)
+
+    messages = build_messages(question, st.session_state.data_summary)
+
+    with st.chat_message("assistant"):
+        thinking = st.empty()
+        thinking.caption("KAUTILYA is thinking...")
+        response = st.write_stream(
+            stream_groq(messages, on_first_token=thinking.empty)
+        )
+        thinking.empty()
+
+    if not isinstance(response, str):
+        response = "".join(str(r) for r in response)
+
+    st.session_state.messages.append({"role": "user", "content": shown})
+    st.session_state.messages.append({"role": "assistant", "content": response})
 
     failed = response.startswith(("AI request failed", "None of the configured"))
     if st.session_state.get("voice_enabled", False) and not failed:
         with st.spinner("Preparing voice briefing..."):
-            script = make_spoken_script(display_text or question, response)
+            script, err = make_spoken_script(shown, response)
             if not script:
-                script = response[:500]  # backup if summary step fails
+                # never read the raw written text aloud
+                st.session_state.voice_error = (
+                    f"Could not create the voice summary ({err})."
+                )
+                return
             voice = VOICE_OPTIONS.get(
                 st.session_state.get("voice_choice"), "en-IN-NeerjaNeural"
             )
             st.session_state.last_audio = text_to_audio_bytes(script, voice)
+            if st.session_state.last_audio is None:
+                st.session_state.voice_error = "Voice audio could not be generated."
 
 
 # ============================================================
@@ -607,7 +679,8 @@ with st.sidebar:
     for i, q in enumerate(quick_questions):
         if st.button(q, key=f"quick_{i}"):
             if st.session_state.df is not None:
-                handle_question(q)
+                st.session_state.pending_question = (q, None)
+                st.session_state.view = "Chat with KAUTILYA"
                 st.rerun()
             else:
                 st.warning("Please load a dataset first!")
@@ -672,9 +745,8 @@ if st.session_state.df is not None:
             4. Top 5 business insights
             5. Recommendations based on the data
             """
-            handle_question(
-                auto_question,
-                display_text="Perform complete auto analysis"
+            st.session_state.pending_question = (
+                auto_question, "Perform complete auto analysis"
             )
             st.rerun()
 
@@ -683,7 +755,7 @@ if st.session_state.df is not None:
             if voice_error:
                 st.error(voice_error)
             else:
-                handle_question(voice_text)
+                st.session_state.pending_question = (voice_text, None)
                 st.rerun()
 
         # Chat history
@@ -693,14 +765,17 @@ if st.session_state.df is not None:
 
         # Chat box: pinned at the bottom, press Enter to send
         prompt = st.chat_input("Ask KAUTILYA about your data...")
+        pending = st.session_state.pop("pending_question", None)
         if prompt:
-            with st.chat_message("user"):
-                st.markdown(prompt)
-            handle_question(prompt)
-            with st.chat_message("assistant"):
-                st.markdown(st.session_state.messages[-1]["content"])
+            pending = (prompt, None)
+        if pending:
+            run_turn(*pending)   # streams the answer like typing
 
-        # Play voice reply once (in the visitor's browser)
+        if st.session_state.get("voice_error"):
+            st.warning(st.session_state.voice_error)
+            st.session_state.voice_error = None
+
+        # Play the short voice briefing once (in the visitor's browser)
         if st.session_state.last_audio:
             st.audio(
                 st.session_state.last_audio,
